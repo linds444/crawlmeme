@@ -2914,6 +2914,47 @@ rep("    el.append(svg);\n    const leg=", r"""    el.append(svg);
     }
     const leg=""")
 
+# ---------------------------------------------------------------------------
+# Private access (Phase 16): the original product's daily draw, token burns and holder rewards are removed from the
+# page entirely, not only hidden. Their sections went in Phase 1 with their API; this drops the code that remained:
+# status pollers, countdowns, the in-browser draw verifier and the payout formatters. No payment, token-holding or
+# payout logic is left in the client.
+# ---------------------------------------------------------------------------
+FINANCIAL_METHODS = ("loadDraw", "drawTick", "runVerify", "drawVals", "loadRewards", "rwUpdate", "rwTick", "runRwVerify", "rwVals",
+                     "rwH", "rwHistSet", "rwHistToggle", "rwHistLoad", "rwHistScroll", "rwHashOpen", "rwHistVerify",
+                     "rwHistVals")
+_meth = list(re.finditer(r"\n  ([A-Za-z_]\w*)\(([^()\n]*)\)\{", t))
+for k in range(len(_meth) - 1, -1, -1):
+    if _meth[k].group(1) in FINANCIAL_METHODS:
+        end = _meth[k + 1].start() if k + 1 < len(_meth) else None
+        if end is None:
+            sys.exit(f"design.html: {_meth[k].group(1)} is the last method — cannot cut it safely")
+        t = t[:_meth[k].start()] + t[end:]
+rep("      ...this.drawVals(),\n      ...this.rwVals(),\n      ...this.rwHistVals(),\n", "")
+rep(" clearInterval(this._drawT); clearInterval(this._rwT);", "")
+
+
+def cut_until(start, keep):
+    """Remove t[start-anchor .. keep) — the text up to, not including, the next `keep` (both unique)."""
+    global t
+    if t.count(start) != 1:
+        sys.exit(f"design.html: cut anchor found {t.count(start)} times: {start[:70]!r}")
+    i = t.find(start)
+    j = t.find(keep, i)
+    if j < 0:
+        sys.exit(f"design.html: cut end not found after {start[:70]!r}")
+    t = t[:i] + t[j:]
+
+
+cut_until("// ---- daily draw (/api/draw/*) ----\n", "// status, feed and history polls")
+cut_until("async function sha256hex(", "// ---- price chart + probably rug")
+for name in FINANCIAL_METHODS + ("verifyDraw", "parseRw", "fmtEth", "drawShort", "rwTiles", "burnKey"):
+    if re.search(r"\b" + name + r"\b", t):
+        sys.exit(f"design.html: financial code left after the cut: {name}")
+for path in ("/api/draw", "/api/rewards"):
+    if path in t:
+        sys.exit(f"design.html: financial endpoint left after the cut: {path}")
+
 enc = encode(t)
 TITLE_OLD = '<title>Bundled Page</title>'
 TITLE_NEW = '<title>' + BRAND + '</title>\n  ' + ICON_LINKS.replace('\n', '\n  ')

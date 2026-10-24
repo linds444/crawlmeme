@@ -1,0 +1,52 @@
+# CrawlMeme on a private network (Phase 16). Start from the repository root:
+#   docker compose -f deploy/private/compose.yml up -d --build
+# The port is bound to the loopback interface only: nothing on your LAN or the internet can reach it. To reach it
+# from your other devices, put it on your tailnet (see deploy/private/README.md) instead of opening the port.
+name: crawlmeme
+
+services:
+  crawlmeme:
+    build:
+      context: ../..
+      dockerfile: deploy/private/Dockerfile
+    env_file: ../../.env                    # RPC keys, Supabase, ACCESS_* — never baked into the image
+    environment:
+      ACCESS_ALLOWED_NETS: "127.0.0.1/32 ::1/128 172.16.0.0/12 100.64.0.0/10"   # localhost, docker bridge, tailnet
+      ACCESS_REQUIRE_LOGIN: "true"
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - crawlmeme-data:/data
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
+  # Scheduled work for a private deployment (no Vercel Cron, no GitHub Actions reaching in): the radar, the market
+  # tracker, the outcome worker and the alert run, each through its own CRON_SECRET-protected endpoint.
+  scheduler:
+    image: curlimages/curl:8.10.1
+    depends_on: [crawlmeme]
+    env_file: ../../.env
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        call() { curl -fsS -m 75 -H "Authorization: Bearer $$CRON_SECRET" "http://crawlmeme:8000$$1" >/dev/null || echo "failed: $$1"; }
+        while true; do
+          for c in robinhood solana base bsc; do call "/api/cron/radar?chain=$$c"; done
+          call /api/cron/track
+          call /api/cron/alerts
+          [ "$$(date -u +%H%M)" \< "0015" ] && call /api/cron/outcomes
+          sleep 900
+        done
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
+volumes:
+  crawlmeme-data:

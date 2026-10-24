@@ -461,6 +461,7 @@ class TestBackground(unittest.TestCase):
 
         h = mock.MagicMock()
         h.path = f"/api/early?token={fakes.TOKEN}"
+        h._access.return_value = False                    # the Phase 16 gate lets this request through
         with mock.patch.object(early, "get", side_effect=get), mock.patch.object(server, "record_early"), \
                 mock.patch.dict(os.environ, {"BACKGROUND_RPS": "2"}):
             with mock.patch.object(early, "background", return_value=True):

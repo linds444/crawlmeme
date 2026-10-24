@@ -86,6 +86,8 @@ from crawler import opmem
 from crawler import replay
 from crawler import trade
 from crawler.recent_store import RecentStore
+from crawler import access
+from crawler import redact
 from crawler import tg_alerts
 from crawler import tg_store
 from bot.tg import Telegram, TelegramError
@@ -304,7 +306,7 @@ def sse(event=None, data=None, id_=None, comment=None):
     if event:
         lines.append(f"event: {event}")
     if data is not None:
-        lines.append("data: " + json.dumps(data, separators=(",", ":")))
+        lines.append("data: " + redact.scrub(json.dumps(data, separators=(",", ":"))))   # no secret leaves (Phase 16)
     return ("\n".join(lines) + "\n\n").encode()
 
 
@@ -627,9 +629,105 @@ def get_recent(limit):
     return out
 
 
+SECURITY_HEADERS = {        # every response (Phase 16): no framing, no MIME sniffing, no indexing of a private instance
+    "x-content-type-options": "nosniff",
+    "x-frame-options": "DENY",
+    "referrer-policy": "same-origin",
+    "permissions-policy": "camera=(), microphone=(), geolocation=(), payment=()",
+    "x-robots-tag": "noindex, nofollow",
+}
+
+
+def _private_cache(cache):
+    """Behind a login, shared caches (CDN, proxies) must never keep a response: public → private."""
+    return cache.replace("public", "private", 1) if access.login_enabled() and cache.startswith("public") else cache
+
+
 class H(BaseHTTPRequestHandler):
+    def end_headers(self):
+        for k, v in SECURITY_HEADERS.items():
+            self.send_header(k, v)
+        super().end_headers()
+
+    def _access(self):
+        """Phase 16 access gate, before any route runs → True when the request was refused (response sent).
+        Order: network allowlist, public paths, fail-closed misconfiguration, session (+ same-origin for POST)."""
+        u = urlparse(self.path)
+        if u.path == "/health":
+            return False
+        if not access.network_ok(self.headers, self.client_address[0]):
+            self._send(403, {"error": "forbidden"})
+            return True
+        if access.is_public(u.path):
+            return False
+        if access.misconfigured():
+            self._send(503, {"error": "access not configured: set ACCESS_PASSWORD_HASH and SESSION_SECRET"})
+            return True
+        if not access.login_enabled():
+            return False
+        if access.check_session(access.cookie_from(self.headers)):
+            if self.command == "POST" and not access.same_origin(self.headers):
+                self._send(403, {"error": "cross-site request refused"})
+                return True
+            return False
+        if u.path.startswith("/api/"):
+            self._send(401, {"error": "sign in required"})
+        else:
+            self.send_response(302)
+            self.send_header("location", access.login_url(u.path + ("?" + u.query if u.query else "")))
+            self.send_header("content-length", "0")
+            self.send_header("cache-control", "no-store")
+            self.end_headers()
+        return True
+
+    def _login(self):
+        """GET /login: the form (or straight on when login is off / already signed in). POST /login: check the
+        password (and code), set the session cookie, 303 to the requested page."""
+        u = urlparse(self.path)
+        nxt = access.safe_next((parse_qs(u.query).get("next") or ["/"])[0])
+        secure = access.secure_request(self.headers, self.client_address[0])
+        if not access.login_enabled():
+            return self._redirect("/")
+        if self.command != "POST":
+            if access.check_session(access.cookie_from(self.headers)):
+                return self._redirect(nxt)
+            return self._send(200, access.login_page(nxt), "text/html; charset=utf-8")
+        if not access.same_origin(self.headers):
+            return self._send(403, access.login_page(nxt, "Sign-in refused: open this page directly."),
+                              "text/html; charset=utf-8")
+        try:
+            n = int(self.headers.get("content-length") or 0)
+            if n < 0 or n > 4096:
+                raise ValueError
+            form = parse_qs(self.rfile.read(n).decode("utf-8", "replace"))
+        except ValueError:
+            return self._send(400, access.login_page(nxt, "Bad request."), "text/html; charset=utf-8")
+        nxt = access.safe_next((form.get("next") or [nxt])[0])
+        ip = str(access.client_ip(self.headers, self.client_address[0]))
+        ok, err = access.attempt((form.get("password") or [""])[0], (form.get("code") or [""])[0], ip)
+        if not ok:
+            print(f"access: failed sign-in from {ip}", flush=True)
+            return self._send(200, access.login_page(nxt, err), "text/html; charset=utf-8")   # the form again, with the error
+        print(f"access: signed in from {ip}", flush=True)
+        self.send_response(303)
+        self.send_header("location", nxt)
+        self.send_header("set-cookie", access.session_cookie(access.make_session(), secure))
+        self.send_header("content-length", "0")
+        self.send_header("cache-control", "no-store")
+        self.end_headers()
+
+    def _logout(self):
+        secure = access.secure_request(self.headers, self.client_address[0])
+        self.send_response(303)
+        self.send_header("location", "/login" if access.login_enabled() else "/")
+        self.send_header("set-cookie", access.clear_cookie(secure))
+        self.send_header("content-length", "0")
+        self.send_header("cache-control", "no-store")
+        self.end_headers()
+
     def _send(self, code, body, ctype="application/json", cache="no-store", headers=None):
-        b = body if isinstance(body, bytes) else json.dumps(body).encode()
+        b = body if isinstance(body, bytes) else redact.scrub(json.dumps(body)).encode()
+        cache = _private_cache(cache)
         self.send_response(code)
         self.send_header("content-type", ctype)
         self.send_header("content-length", str(len(b)))
@@ -666,7 +764,7 @@ class H(BaseHTTPRequestHandler):
             except (TypeError, ValueError):
                 fresh = False
         self.send_response(304 if fresh else 200)
-        self.send_header("cache-control", HTML_CACHE)
+        self.send_header("cache-control", "private, no-cache" if access.login_enabled() else HTML_CACHE)
         self.send_header("etag", etag)
         self.send_header("last-modified", modified)
         if fresh:
@@ -747,7 +845,7 @@ class H(BaseHTTPRequestHandler):
         return False
 
     def _redirect(self, to):
-        """302 to a same-site path (fixed targets only: never a URL taken from the request)."""
+        """302 to a same-site path: a fixed target, or one already passed through access.safe_next."""
         self.send_response(302)
         self.send_header("location", to)
         self.send_header("content-length", "0")
@@ -871,7 +969,13 @@ class H(BaseHTTPRequestHandler):
         return job
 
     def do_POST(self):
+        if self._access():
+            return
         u = urlparse(self.path)
+        if u.path == "/login":
+            return self._login()
+        if u.path == "/logout":
+            return self._logout()
         if u.path == "/api/telegram":
             return self._telegram()
         if urlparse(self.path).path != "/api/scan":
@@ -921,10 +1025,16 @@ class H(BaseHTTPRequestHandler):
         return self.do_GET()
 
     def do_GET(self):
+        if self._access():
+            return
         u = urlparse(self.path)
         q = parse_qs(u.query)
         if u.path == "/health":
             return self._send(200, {"ok": True})
+        if u.path == "/login":
+            return self._login()
+        if u.path == "/logout":
+            return self._logout()
         if u.path == "/api/cron/alerts":
             return self._cron_alerts()
         if u.path == "/api/cron/telegram":
