@@ -161,6 +161,25 @@ class TestDiscovery(unittest.TestCase):
         self.assertEqual(out["failed"], [{"token": "a", "error": "RuntimeError"}])
         self.assertEqual([s["token"] for s in out["scanned"]], ["seen", "b"])   # nothing recent in memory here
 
+    def test_an_overrunning_scan_cannot_time_the_run_out(self):
+        """Production 504s (BNB on Nov 1, Robinhood on Nov 2): one scan ran ~48 s past its budget and Vercel killed
+        the whole run at 60 s. Each scan now has a hard wall-clock limit; the run answers with what it finished."""
+        import threading, time
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        def scan(tok):
+            if tok == "b":
+                release.wait(30)                         # hangs far past the run's limit
+            return {"band": "OK", "score": 70}
+        with mock.patch.object(memory_db, "call", return_value=[]), mock.patch.object(radar, "RUN_MAX_S", 1.0):
+            t0 = time.time()
+            out = radar.discover("base", pools=self.pools(), now=NOW, scan=scan)
+        self.assertLess(time.time() - t0, 3.0)
+        self.assertEqual({s["token"] for s in out["scanned"]}, {"a", "seen"})   # finished before the hang
+        self.assertEqual(out["failed"], [{"token": "b", "error": "Overrun"}])
+        self.assertEqual(out["refreshed"], 0)                     # nothing more starts after an overrun
+
     def test_dexpaprika_fallback_picks_the_new_side(self):
         weth = "0x4200000000000000000000000000000000000006"
         rows = {"results": [

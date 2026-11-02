@@ -23,7 +23,7 @@ import os, threading, time, urllib.parse
 from datetime import datetime, timezone
 
 from crawler import detect as d
-from crawler import engine, market, memory_db
+from crawler import bounded, engine, market, memory_db
 
 BAND_RANK = {"CLEAN": 0, "OK": 1, "RISKY": 2, "DANGER": 3}
 DEFAULT_BANDS = ("CLEAN", "OK")
@@ -315,12 +315,22 @@ def discover(chain, budget=SCAN_START_S, record=None, scan=None, pools=None, now
                  or []) if toks else set()
     cands = candidates(pools, recent, now)
     out["candidates"] = len(cands)
+    overrun = False
+
+    def bounded_scan(tok):
+        # a hard wall-clock limit: one overrunning scan must not push the whole run past Vercel's 60 s (504)
+        return bounded.run(lambda: scan(tok), RUN_MAX_S - (time.time() - t0), name=f"radar-scan-{chain}")
+
     for c in cands:
         if time.time() - t0 > budget:
             break
         try:
-            res = scan(c["token"])
+            res = bounded_scan(c["token"])
             out["scanned"].append({"token": c["token"], "band": res.get("band"), "score": res.get("score")})
+        except bounded.Overrun:
+            out["failed"].append({"token": c["token"], "error": "Overrun"})
+            overrun = True
+            break                     # the late scan still holds RPC slots: start nothing more this run
         except Exception as e:
             out["failed"].append({"token": c["token"], "error": type(e).__name__})
     # radar tokens of this chain: a market snapshot each (a collapse between scans is seen), then rescan the stalest
@@ -328,7 +338,7 @@ def discover(chain, budget=SCAN_START_S, record=None, scan=None, pools=None, now
                                                      "p_limit": 300}) or [] if r.get("chain") == chain]
     snaps = []
     for r in rows[:REFRESH_MAX]:
-        if time.time() - t0 > RUN_MAX_S - 4:
+        if overrun or time.time() - t0 > RUN_MAX_S - 4:
             break
         m = market.fetch_market(r["token"], engine.GT_NETWORK.get(chain, chain), budget=3.0) or {}
         if m.get("price_usd") is not None or m.get("liquidity_usd") is not None:
@@ -341,11 +351,14 @@ def discover(chain, budget=SCAN_START_S, record=None, scan=None, pools=None, now
                    key=lambda r: _ts((r.get("scan") or {}).get("scanned_at")) or 0)
     for r in stale:
         age = (now or time.time()) - (_ts(r["scan"].get("scanned_at")) or 0)
-        if time.time() - t0 > budget or age < RESCAN_MIN * 60:
+        if overrun or time.time() - t0 > budget or age < RESCAN_MIN * 60:
             break
         try:
-            res = scan(r["token"])
+            res = bounded_scan(r["token"])
             out["rescanned"].append({"token": r["token"], "band": res.get("band"), "score": res.get("score")})
+        except bounded.Overrun:
+            out["failed"].append({"token": r["token"], "error": "Overrun"})
+            break
         except Exception as e:
             out["failed"].append({"token": r["token"], "error": type(e).__name__})
     out["elapsed_s"] = round(time.time() - t0, 1)

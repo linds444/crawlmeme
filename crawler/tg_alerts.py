@@ -18,6 +18,7 @@ A chat that blocked the bot (403) is removed with its watchlist.
 import html, os, time
 
 from crawler import alerts
+from crawler import bounded
 from crawler import tg_store as store
 
 FRESH_H = 48              # global alerts only for tokens launched within this many hours
@@ -331,8 +332,9 @@ def cron(scan, budget=48.0, clock=time.monotonic, send=None, query=None, early_g
     for d in due:
         if budget - (clock() - t0) < SCAN_EST_S:
             break
-        try:
-            res = scan(d["chain"], d["token"])
+        try:   # hard wall-clock limit: one overrunning scan must not push the run past Vercel's 60 s
+            res = bounded.run(lambda: scan(d["chain"], d["token"]), max(1.0, budget - (clock() - t0) - 2),
+                              name="alerts-recheck")
             share = early_share(d["chain"], d["token"], early_get) if budget - (clock() - t0) > 12 else None
             n = on_scan(res, early_share=share, deliver=False)
             out["rechecked"].append({"chain": d["chain"], "token": d["token"], "band": res.get("band"), "queued": n})
